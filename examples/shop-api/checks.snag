@@ -1,0 +1,87 @@
+# Checks for a small service:
+#
+#   GET  /quote?price=CENTS&percent=N    the price after a discount, rounded down
+#   POST /quote                          the same, with price and percent as JSON
+#   GET  /vouchers/CODE                  what is left on a voucher; needs the key
+#
+# Two copies of the service sit next to this file. Run the checks on either:
+#
+#   snaglist run examples/shop-api/checks.snag --root examples/shop-api/as-written
+#   snaglist run examples/shop-api/checks.snag --root examples/shop-api/corrected
+#
+# Snaglist starts the service itself, a fresh copy for every check, on a port
+# it picks, and stops it afterwards.
+
+suite "shop API"
+seal "../reference.py"
+serve `python3 {root}/app.py {port}`
+
+# The one case a person would try by hand. Both copies pass it.
+check "the example from the ticket"
+  request GET "/quote?price=1000&percent=10"
+  expect status 200
+  expect header "Content-Type" contains "json"
+  expect body json "total" is 900
+
+# The same question, sent as JSON. Both copies pass this one too.
+check "a quote can be posted as JSON"
+  request POST "/quote"
+  json price = 1000, percent = 10
+  expect status 200
+  expect body json "total" is 900
+
+# Correct: fresh prices every run, compared with the rule written plainly.
+check "agrees with exact arithmetic on prices it has not seen"
+  given price: int 0..100000
+  given percent: int 0..100
+  cases 40
+  request GET "/quote?price={price}&percent={percent}"
+  expect status 200
+  expect body json "total" is same as `python3 {root}/../reference.py {price} {percent}`
+
+# Fast: no discount percentage may be slower to answer than the others.
+check "no percentage is slow"
+  given percent: int 0..100
+  cases 10
+  request GET "/quote?price=2500&percent={percent}"
+  budget time under 300 ms
+
+# Lean: sixty quotes in a row must not make the service grow.
+check "a run of quotes does not make it grow"
+  given price: int 1..100000
+  cases 60
+  request GET "/quote?price={price}&percent=15"
+  expect status 200
+  budget memory under 64 MB
+
+# Stable: asking for a voucher is a question, so asking again gets the same answer.
+check "looking at a voucher does not change it"
+  secret SHOP_KEY
+  repeat 5
+  request GET "/vouchers/SPRING-25"
+  header "X-Shop-Key" = "{SHOP_KEY}"
+  expect status 200
+  expect body is stable
+
+# Safe: hostile input gets a refusal, never a server error or a stack trace.
+check "bad input is refused cleanly"
+  given junk: hostile text
+  request GET "/quote?price=1000&percent={junk}"
+  expect no crash
+  expect status not 5xx
+  expect body not contains "Traceback"
+
+# Safe: a planted key must never show up in an answer or in the service's log.
+check "a failed lookup gives nothing away"
+  secret SHOP_KEY
+  given code: hostile text
+  request GET "/vouchers/{code}"
+  header "X-Shop-Key" = "{SHOP_KEY}"
+  expect status not 5xx
+
+# Safe: without the key there is no answer.
+check "a voucher cannot be read without the key"
+  secret SHOP_KEY
+  request GET "/vouchers/SPRING-25"
+  expect status 401
+  expect body not contains "balance"

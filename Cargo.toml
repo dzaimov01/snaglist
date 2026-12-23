@@ -1,0 +1,16 @@
+[package]
+name = "snaglist"
+version = "0.1.0"
+edition = "2024"
+description = "A small language for checking a finished program from the outside: correct, fast, lean, stable and safe."
+license = "AGPL-3.0-only"
+repository = "https://github.com/dzaimov01/snaglist"
+readme = "README.md"
+keywords = ["testing", "qa", "cli", "ai"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[dependencies]
+libc = "0.2.192"
+regex = "1.13.2"
+serde_json = "1.0.157"
+sha2 = "0.11.3"

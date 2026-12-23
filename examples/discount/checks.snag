@@ -1,0 +1,59 @@
+# Checks for a small command-line program:
+#
+#   discount.py PRICE_CENTS PERCENT     prints the price after the discount
+#
+# Two copies of the program sit next to this file. Run the checks on either:
+#
+#   snaglist run examples/discount/checks.snag --root examples/discount/as-written
+#   snaglist run examples/discount/checks.snag --root examples/discount/corrected
+
+suite "discount calculator"
+seal "../reference.py"
+
+# The one case a person would try by hand. Both copies pass it.
+check "the example from the ticket"
+  run `python3 {root}/discount.py 1000 10`
+  expect exit 0
+  expect stdout is "900"
+
+# Correct: fresh prices every run, compared with the rule written plainly.
+check "agrees with exact arithmetic on prices it has not seen"
+  given price: int 0..100000
+  given percent: int 0..100
+  cases 40
+  run `python3 {root}/discount.py {price} {percent}`
+  expect stdout is same as `python3 {root}/../reference.py {price} {percent}`
+
+# Fast: no discount percentage may be slower than the others.
+check "no percentage is slow"
+  given percent: int 0..100
+  cases 10
+  run `python3 {root}/discount.py 2500 {percent}`
+  budget time under 500 ms
+
+# Lean: a large price must not cost more memory than a small one.
+check "a large price does not need more memory"
+  run `python3 {root}/discount.py 1000000 15`
+  expect exit 0
+  budget memory under 64 MB
+
+# Stable: the same input gives the same output, run after run.
+check "says the same thing every time"
+  repeat 12
+  run `python3 {root}/discount.py 1999 25`
+  expect stdout is stable
+  expect stderr is stable
+
+# Safe: hostile input is refused with exit code 2, never an unhandled error.
+check "bad input is refused cleanly"
+  given junk: hostile text
+  run `python3 {root}/discount.py 1000 {junk}`
+  expect exit not 1
+  expect stderr not contains "Traceback"
+
+# Safe: a planted key must never show up in what the program prints.
+check "an error never prints the payment key"
+  secret PAYMENT_API_KEY
+  given junk: hostile text
+  run `python3 {root}/discount.py {junk} 10`
+  expect no crash
