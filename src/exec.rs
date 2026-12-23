@@ -2,9 +2,9 @@
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,6 +60,7 @@ pub fn launch(spec: &Launch) -> Result<Outcome, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    let _prepared = prepare(&mut command, &spec.cwd, &spec.env)?;
 
     let started = Instant::now();
     let mut child = command
@@ -120,6 +121,105 @@ pub fn launch(spec: &Launch) -> Result<Outcome, String> {
         wall: waited.ended.duration_since(started),
         peak_memory_bytes: waited.peak_memory_bytes,
     })
+}
+
+// ------------------------------------------------------ before it starts
+
+/// Set by `--contain`: every program started from now on is caged.
+static CONTAIN: AtomicBool = AtomicBool::new(false);
+
+/// From now on, no program this process starts can change a file outside
+/// the folder it runs in and its own home and temporary folders. `Err` when
+/// this system cannot promise that; nothing is switched on in that case.
+pub fn contain_writes() -> Result<(), String> {
+    if !crate::cage::supported() {
+        return Err(
+            "--contain needs Linux 5.13 or later with Landlock switched on; this system cannot do it"
+                .to_string(),
+        );
+    }
+    CONTAIN.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// What must stay alive until the program has been started.
+pub(crate) struct Prepared {
+    _cage: Option<crate::cage::Cage>,
+}
+
+/// Everything that has to happen just before a program or a service starts.
+pub(crate) fn prepare(
+    command: &mut Command,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<Prepared, String> {
+    keep_own_memory_low();
+    let cage = if CONTAIN.load(Ordering::SeqCst) {
+        let mut folders = vec![cwd.to_path_buf()];
+        for (name, value) in env {
+            if (name == "HOME" || name == "TMPDIR") && Path::new(value).is_dir() {
+                folders.push(PathBuf::from(value));
+            }
+        }
+        let cage = crate::cage::Cage::around(&folders)
+            .map_err(|problem| format!("could not contain the program: {problem}"))?;
+        Some(cage)
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let cage = cage.as_ref().map(|cage| cage.fd());
+        // SAFETY: the closure runs between fork and exec and makes only
+        // plain system calls; it allocates nothing and takes no lock.
+        unsafe {
+            command.pre_exec(move || {
+                // If this process is killed outright, nothing is left to
+                // clean up after it, so the program is told to die with it.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+                match cage {
+                    Some(cage) => crate::cage::enter(cage),
+                    None => Ok(()),
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+    Ok(Prepared { _cage: cage })
+}
+
+/// On Linux a new program's peak memory does not start from nothing: it
+/// starts from what the process that started it holds, or once held. Left
+/// alone, no program could ever be seen to use less than this process.
+/// Three things keep that floor down to a megabyte or two.
+///
+/// What a program printed can be many megabytes, and the system's allocator
+/// likes to keep such memory for later once it is freed. It is told to hand
+/// large pieces straight back, and to give up what it has kept so far. Then
+/// this process's own peak is forgotten, so that only what it holds right
+/// now can count.
+///
+/// What this cannot help is memory that is in use at this very moment, such
+/// as the output of another program still being judged on another thread.
+fn keep_own_memory_low() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        // SAFETY: both calls only adjust the allocator; they may be made at
+        // any time and from any thread.
+        ASKED.call_once(|| unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+        });
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+    }
 }
 
 /// What the system reported when a program ended.

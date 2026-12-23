@@ -4,7 +4,7 @@ Snaglist is a small language for checking a finished program from the outside. Y
 
 It is meant for code written by an AI, where the author often wrote the tests too. A snag list is the list of faults a buyer checks on a new building before accepting it. The checking is done by someone other than the builder, on the finished thing.
 
-This is version 0.1.0. It tests command-line programs and HTTP services. It was built and tested on macOS on Apple silicon; it is written to work on Linux too, but has not been run there yet. [What it does not do](#what-it-does-not-do) lists the gaps.
+This is version 0.1.0. It tests command-line programs and HTTP services. It runs on macOS and on Linux. [What it does not do](#what-it-does-not-do) lists the gaps.
 
 ## A check file
 
@@ -172,7 +172,7 @@ Inside a check, in any order:
 | `repeat N` | Runs every input N times. |
 | `given NAME: KIND` | A generated input. See below. |
 | `cases N` | How many generated inputs to run. The default is 20. |
-| `secret NAME` | Plants a fake secret in the variable NAME. The check fails if its value appears in stdout or stderr, or for a service in an answer or in anything it printed. |
+| `secret NAME` | Plants a fake secret in the variable NAME. The check fails if its value appears in stdout or stderr, or for a service in an answer or in anything it printed. It is also recognised in base64, in hex and written backwards. |
 | `expect ...` | Something that must be true of every run. |
 | `budget ...` | A limit on time or memory over all the runs. |
 
@@ -229,6 +229,21 @@ Four rules are worth knowing.
 
 Every run picks a new seed and prints it. Generated inputs come from the seed, so nobody can know them ahead of time, and `--seed NUMBER` replays a run that failed.
 
+## Running faster, and running less
+
+`snaglist run` starts several programs at once, one per processor up to 8. `--jobs 4` sets the number, and `--jobs 1` runs everything in turn.
+
+- **The report does not change.** The same seed gives the same inputs, and results are shown in the order the checks are written, however the work was shared out.
+- **Some checks still run alone.** A check with a `budget` line waits until the others are done and then has the machine to itself, so that what it measures is not spoiled by other work. So does a check that says `in project`, because two programs in the same folder can trip over each other.
+- **A service check takes one place.** Its requests still go to one copy of the service, one after another.
+- **What you did not budget is rougher.** The times shown for the other checks include waiting for a busy processor. On Linux their memory can read too high as well, while Snaglist is holding megabytes of another program's output. Put a `budget` line on anything whose speed or size matters.
+
+`--only TEXT` runs only the checks with TEXT somewhere in their name, whatever the case of the letters. Give it more than once to choose more. A seal still covers the whole file. The report says how many checks were left out, on the screen and as `left_out` in the JSON, so a pass of some checks cannot be taken for a pass of all of them.
+
+```bash
+snaglist run checks --only "payment key" --seed 2026
+```
+
 ## Sealing
 
 Editing a check so that it passes is easier than fixing the program. Sealing makes such an edit visible.
@@ -253,7 +268,18 @@ The lock sits in the project folder unless `--lock` says otherwise. It names eac
 - **A stripped environment.** The program sees `PATH`, plus `HOME` and `TMPDIR` pointing at its folder, plus whatever the check sets or passes. Nothing else of yours.
 - **Cleaned up.** At the timeout the program and its children are killed. Children left running after a normal exit are killed too, and so is whatever is running when you press Ctrl-C.
 
-This is tidiness, not a sandbox. The program can still read and write any file you can, and use the network. Run checks on code you do not trust inside a container or a virtual machine.
+- **Not left behind.** On Linux, if Snaglist itself is killed outright, the program it started is killed with it. Programs that one started in turn are not.
+- **Memory is measured by the system.** It is the most the program held at once. On Linux no reading can be lower than what Snaglist itself holds when the program starts. That is a few megabytes at most, so a budget below that cannot be met. It is more while Snaglist still holds a large output: the first one a check with `is stable` keeps to compare the repeats with, or what a reference printed for the same input.
+
+This is tidiness, not a sandbox. The program can still read and write any file you can, and use the network.
+
+`--contain` takes away the writing. With it, a program or a service can create, change, rename and delete files only in the folder it runs in and in its own home and temporary folders, which for most checks are all the same empty folder. Everything it starts is held to the same rule. A check that says `in project` may write in the project.
+
+```bash
+snaglist run checks --contain
+```
+
+`--contain` needs Linux 5.13 or later; elsewhere Snaglist refuses to run with it. A contained program can still read every file you can, and can still use the network, so it does not keep a secret on your disk from being read and sent away. It also cannot gain rights it did not start with, so a program that relies on `sudo` will fail. For code you do not trust at all, run the checks inside a container or a virtual machine as well.
 
 A check file runs commands, so read one before you run it, as you would a script.
 
@@ -270,7 +296,7 @@ Snaglist sends requests only to a service it started itself, on this machine. Yo
 
 ## Reports and exit codes
 
-`--json FILE` writes the full result: the seed, the seal's state, and for each check its verdict, run count, times, peak memory and every broken line with the input that broke it.
+`--json FILE` writes the full result: the seed, the seal's state, whether the programs were contained, how many checks `--only` left out, and for each check its verdict, run count, times, peak memory and every broken line with the input that broke it.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -287,12 +313,12 @@ Snaglist sends requests only to a service it started itself, on this machine. Yo
 - **It proves nothing.** A pass means these checks held on these inputs. Rare faults get through: an early draft of the example's rounding fault gave a wrong answer on 0.68% of 200,000 random inputs, and at that rate 40 fresh cases miss it about three times in four. The fault in the example now is a commoner one.
 - **Services: one request at a time, plain HTTP, started by Snaglist.** A check cannot yet make several requests in a row, such as logging in and then fetching. It cannot send requests at the same time, keep cookies, follow redirects or speak HTTPS, and it will not test a service that is already running or on another machine. See [How a service is run](#how-a-service-is-run).
 - **No browsers or graphical programs.**
-- **No containment.** See [How a program is run](#how-a-program-is-run).
+- **Only writing is contained, and only on Linux.** `--contain` stops a program from changing files outside its own folders. Nothing stops it from reading your files or using the network. See [How a program is run](#how-a-program-is-run).
 - **It does not read source code.** Hard-coded secrets and bad dependencies need a scanner. You can run one as a check with `in project` and `expect exit 0`.
 - **It does not judge the checks.** Weak checks pass weak programs. Breaking the program on purpose to see whether the checks notice is planned, not built.
-- **No Windows, and Linux is untested.**
+- **No Windows.**
 - **Budgets measure, they do not cap.** A program that eats all your memory will do so until its timeout.
-- **Timings are from your machine.** Runs happen one at a time, but a busy machine still slows them, so leave budgets some room.
+- **Timings are from your machine.** A check with a time budget runs alone, but a busy machine still slows it, so leave budgets some room.
 
 ## Development
 
@@ -300,7 +326,9 @@ Snaglist sends requests only to a service it started itself, on this machine. Yo
 cargo test
 ```
 
-The suite covers the parser, the program runner, the HTTP client, starting and stopping services, input generation, every kind of check, sealing, stopping part-way, both examples and the command itself. It needs `sh` and `python3`.
+The suite covers the parser, the program runner, the HTTP client, starting and stopping services, input generation, every kind of check, running side by side, containment, sealing, stopping part-way, both examples and the command itself. It needs `sh` and `python3`.
+
+`.github/workflows/ci.yml` runs the formatter, Clippy, the suite and both examples on Linux and on macOS for every push and pull request.
 
 ## Licence
 

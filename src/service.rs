@@ -117,6 +117,7 @@ impl Service {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        let _prepared = exec::prepare(&mut command, &spec.cwd, &spec.env)?;
         let mut child = command
             .spawn()
             .map_err(|problem| format!("could not start {}: {problem}", spec.program))?;
@@ -256,7 +257,8 @@ impl Drop for Service {
 /// What a service has written to one of its output streams.
 struct Log {
     kept: Arc<Mutex<Vec<u8>>>,
-    done: mpsc::Receiver<()>,
+    /// Behind a lock only so that a service can be looked at from any thread.
+    done: Mutex<mpsc::Receiver<()>>,
 }
 
 impl Log {
@@ -282,7 +284,10 @@ impl Log {
             }
             let _ = finished.send(());
         });
-        Log { kept, done }
+        Log {
+            kept,
+            done: Mutex::new(done),
+        }
     }
 
     fn so_far(&self) -> Vec<u8> {
@@ -294,6 +299,10 @@ impl Log {
 
     /// Waits a little for the stream to be read to its end.
     fn settle(&self, wait: Duration) {
-        let _ = self.done.recv_timeout(wait);
+        let _ = self
+            .done
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .recv_timeout(wait);
     }
 }

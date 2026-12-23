@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 /// How many generated inputs a check runs when it has no `cases` line.
@@ -82,7 +83,79 @@ pub fn time_stats(times_ms: &[f64]) -> Option<TimeStats> {
     })
 }
 
+/// How many programs may run at the same moment. Whoever wants to start one
+/// takes a turn first and gives it back when the program has ended.
+pub struct Pool {
+    jobs: usize,
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A turn taken from a [`Pool`]. Dropping it gives the turn back.
+pub struct Turn<'a>(&'a Pool);
+
+impl Pool {
+    pub fn new(jobs: usize) -> Pool {
+        let jobs = jobs.max(1);
+        Pool {
+            jobs,
+            free: Mutex::new(jobs),
+            freed: Condvar::new(),
+        }
+    }
+
+    pub fn jobs(&self) -> usize {
+        self.jobs
+    }
+
+    /// Waits until fewer than `jobs` turns are out, then takes one.
+    pub fn take(&self) -> Turn<'_> {
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while *free == 0 {
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+        *free -= 1;
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .free
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// True if the check must have the machine to itself. A budget is judged on
+/// what was measured, and other work spoils the measuring: it stretches
+/// times, and on Linux the memory this process holds for another program's
+/// output would be counted against this one. A check that runs in the
+/// project folder waits too, because two programs there at once could trip
+/// over each other.
+pub fn runs_alone(check: &Check) -> bool {
+    check.in_project || !check.budgets.is_empty()
+}
+
+/// Runs one check, one program at a time.
 pub fn run_check(check: &Check, options: &Options) -> CheckResult {
+    run_check_with(check, options, &Pool::new(1))
+}
+
+/// Runs one check, starting programs only as the pool allows. With a pool
+/// of more than one, the inputs of a program check run side by side, unless
+/// the check [`runs_alone`]. The result does not depend on the pool: the
+/// same seed gives the same inputs, reported in the same order.
+pub fn run_check_with(check: &Check, options: &Options, pool: &Pool) -> CheckResult {
     let mut rng = Rng::new(inputs::seed_for(options.seed, &check.name));
     let secrets = check
         .secrets
@@ -98,48 +171,60 @@ pub fn run_check(check: &Check, options: &Options) -> CheckResult {
 
     let cases = case_count(check);
     let repeat = check.repeat as usize;
+    let givens: Vec<Vec<(String, String)>> = (0..cases)
+        .map(|case| {
+            check
+                .givens
+                .iter()
+                .map(|g| (g.name.clone(), inputs::generate(&g.kind, case, &mut rng)))
+                .collect()
+        })
+        .collect();
     let mut runs = 0;
-    // A request check needs its service before the first run.
-    let started = match &check.service {
-        Some(_) => session.start_service(),
-        None => Ok(()),
-    };
-    match started {
-        Err(problem) => session.tally.push((
-            "service".to_string(),
-            Failure {
-                line: session.serve_line(),
-                message: problem,
-                inputs: Vec::new(),
-                count: None,
-            },
-        )),
-        Ok(()) => {
-            'cases: for case in 0..cases {
-                let given: Vec<(String, String)> = check
-                    .givens
-                    .iter()
-                    .map(|g| (g.name.clone(), inputs::generate(&g.kind, case, &mut rng)))
-                    .collect();
-                let mut memory = CaseMemory::default();
-                for _ in 0..repeat {
-                    // Asked to stop: what is running has been killed already.
-                    if exec::interrupted().is_some() {
-                        break 'cases;
+    match &check.request {
+        None => {
+            runs = session.run_commands(&givens, repeat, pool);
+            session.judge_budgets(runs);
+        }
+        // The requests of one check go to one copy of the service, one after
+        // another, so the whole check takes a single turn.
+        Some(request) => {
+            let _turn = pool.take();
+            match session.start_service() {
+                Err(problem) => session.tally.push((
+                    "service".to_string(),
+                    Failure {
+                        line: session.serve_line(),
+                        message: problem,
+                        inputs: Vec::new(),
+                        count: None,
+                    },
+                )),
+                Ok(()) => {
+                    'cases: for given in &givens {
+                        let mut memory = CaseMemory::default();
+                        for _ in 0..repeat {
+                            // Asked to stop: what is running has been killed already.
+                            if exec::interrupted().is_some() {
+                                break 'cases;
+                            }
+                            session.run = runs;
+                            runs += 1;
+                            for (key, line, message) in
+                                session.one_request(request, given, &mut memory)
+                            {
+                                session.record(key, line, message, given, session.run);
+                            }
+                            session.last_given = given.clone();
+                            if session.stop {
+                                break 'cases;
+                            }
+                        }
                     }
-                    session.run = runs;
-                    runs += 1;
-                    for (key, line, message) in session.one_run(&given, &mut memory) {
-                        session.record(key, line, message, &given, session.run);
-                    }
-                    session.last_given = given.clone();
-                    if session.stop {
-                        break 'cases;
-                    }
+                    session.close_service();
+                    session.judge_budgets(runs);
                 }
             }
-            session.close_service();
-            session.judge_budgets(runs);
         }
     }
 
@@ -220,6 +305,8 @@ struct Session<'a> {
     check: &'a Check,
     root: &'a Path,
     secrets: Vec<(String, String)>,
+    /// The same secrets, in every form they are looked for.
+    canaries: Vec<Canary>,
     regexes: HashMap<usize, regex::Regex>,
     times_ms: Vec<f64>,
     peak_memory_bytes: Option<u64>,
@@ -257,6 +344,89 @@ enum When {
 /// A broken line from one run: a key for its cause, the line, the message.
 type Broken = (String, usize, String);
 
+/// What one run of a program showed.
+struct RunReport {
+    /// How long it took, the most memory it held, and whether its output
+    /// was cut. `None` when the program never started.
+    measured: Option<(Duration, u64, bool)>,
+    broken: Vec<Broken>,
+}
+
+/// A planted secret, in every form it is looked for. A program that prints
+/// its key in base64 or in hex has given it away just the same.
+struct Canary {
+    name: String,
+    /// What to look for, and how to describe finding it.
+    forms: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl Canary {
+    fn new(name: &str, value: &str) -> Canary {
+        let bytes = value.as_bytes();
+        let mut forms: Vec<(&'static str, Vec<u8>)> = vec![("", bytes.to_vec())];
+        let mut add = |label: &'static str, needle: Vec<u8>| {
+            if !needle.is_empty() && !forms.iter().any(|(_, existing)| *existing == needle) {
+                forms.push((label, needle));
+            }
+        };
+        for alphabet in [BASE64, BASE64_URL] {
+            for needle in base64_needles(bytes, alphabet) {
+                add(", base64-encoded", needle);
+            }
+        }
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        add(", hex-encoded", hex.to_uppercase().into_bytes());
+        add(", hex-encoded", hex.into_bytes());
+        add(", reversed", bytes.iter().rev().copied().collect());
+        Canary {
+            name: name.to_string(),
+            forms,
+        }
+    }
+
+    /// How the secret appears in these bytes: `""` for as it is, a few
+    /// words for an encoded form, `None` for not at all.
+    fn found_in(&self, bytes: &[u8]) -> Option<&'static str> {
+        self.forms
+            .iter()
+            .find(|(_, needle)| memchr::memmem::find(bytes, needle).is_some())
+            .map(|(form, _)| *form)
+    }
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// What base64 makes of the secret wherever it falls in a longer text.
+/// Base64 turns three bytes into four characters, so the secret can start
+/// at three different places in that rhythm, and each gives other
+/// characters. The characters at either end that also depend on the bytes
+/// around the secret are left out.
+fn base64_needles(secret: &[u8], alphabet: &[u8; 64]) -> Vec<Vec<u8>> {
+    (0..3)
+        .map(|before| {
+            let mut bytes = vec![0u8; before];
+            bytes.extend_from_slice(secret);
+            let mut encoded = Vec::new();
+            for group in bytes.chunks(3) {
+                let mut word = [0u8; 3];
+                word[..group.len()].copy_from_slice(group);
+                let bits = u32::from(word[0]) << 16 | u32::from(word[1]) << 8 | u32::from(word[2]);
+                // A group of one byte fills two characters, of two bytes three.
+                for place in 0..=group.len() {
+                    encoded.push(alphabet[(bits >> (18 - 6 * place)) as usize & 63]);
+                }
+            }
+            // The first characters hold bits of what came before the secret,
+            // and the last holds bits of what comes after, unless the secret
+            // ends exactly on a group.
+            let from = [0, 2, 3][before];
+            let to = encoded.len() - usize::from(bytes.len() % 3 != 0);
+            encoded.get(from..to).unwrap_or_default().to_vec()
+        })
+        .collect()
+}
+
 /// What one run produced: a finished program, or an answer from the service.
 enum Seen<'a> {
     Program { outcome: &'a Outcome, cwd: &'a Path },
@@ -291,6 +461,10 @@ impl Session<'_> {
         Session {
             check,
             root,
+            canaries: secrets
+                .iter()
+                .map(|(name, value)| Canary::new(name, value))
+                .collect(),
             secrets,
             regexes,
             times_ms: Vec::new(),
@@ -332,25 +506,122 @@ impl Session<'_> {
         }
     }
 
-    /// Runs the check once and returns every line of it that was broken.
-    fn one_run(&mut self, given: &[(String, String)], memory: &mut CaseMemory) -> Vec<Broken> {
-        match &self.check.request {
-            Some(request) => self.one_request(request, given, memory),
-            None => self.one_command(given, memory),
+    /// Runs a program check: every input, `repeat` times each, and returns
+    /// how many runs were made. One input does not depend on another, so
+    /// when the pool allows more than one program at a time the inputs run
+    /// side by side. What they found is taken in afterwards, in order.
+    fn run_commands(
+        &mut self,
+        givens: &[Vec<(String, String)>],
+        repeat: usize,
+        pool: &Pool,
+    ) -> usize {
+        let workers = if runs_alone(self.check) {
+            1
+        } else {
+            pool.jobs().min(givens.len())
+        };
+        let finished: Vec<Vec<RunReport>> = if workers <= 1 {
+            let mut finished = Vec::new();
+            for given in givens {
+                let reports = self.run_case(given, repeat, pool);
+                let cut_short = reports.len() < repeat;
+                finished.push(reports);
+                if cut_short {
+                    break;
+                }
+            }
+            finished
+        } else {
+            let session = &*self;
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<Vec<RunReport>>>> =
+                givens.iter().map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let case = next.fetch_add(1, Ordering::SeqCst);
+                            if case >= givens.len() || exec::interrupted().is_some() {
+                                break;
+                            }
+                            let reports = session.run_case(&givens[case], repeat, pool);
+                            *slots[case]
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner()) = Some(reports);
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map_while(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                })
+                .collect()
+        };
+
+        let mut runs = 0;
+        for (given, reports) in givens.iter().zip(finished) {
+            let cut_short = reports.len() < repeat;
+            for report in reports {
+                self.run = runs;
+                runs += 1;
+                self.absorb(report, given);
+            }
+            // Asked to stop part-way: nothing after this input counts.
+            if cut_short {
+                break;
+            }
+        }
+        runs
+    }
+
+    /// Runs one input `repeat` times, or fewer if asked to stop.
+    fn run_case(&self, given: &[(String, String)], repeat: usize, pool: &Pool) -> Vec<RunReport> {
+        let mut memory = CaseMemory::default();
+        let mut reports = Vec::with_capacity(repeat);
+        for _ in 0..repeat {
+            let _turn = pool.take();
+            // Asked to stop: what is running has been killed already.
+            if exec::interrupted().is_some() {
+                break;
+            }
+            reports.push(self.command_once(given, &mut memory));
+        }
+        reports
+    }
+
+    /// Takes in what one run of a program showed.
+    fn absorb(&mut self, report: RunReport, given: &[(String, String)]) {
+        if let Some((wall, peak, cut)) = report.measured {
+            self.took(wall, given);
+            self.peak_memory_bytes = Some(self.peak_memory_bytes.unwrap_or(0).max(peak));
+            if self.hungriest.as_ref().is_none_or(|(most, _)| peak > *most) {
+                self.hungriest = Some((peak, given.to_vec()));
+            }
+            self.output_was_cut |= cut;
+        }
+        let run = self.run;
+        for (key, line, message) in report.broken {
+            self.record(key, line, message, given, run);
         }
     }
 
-    /// Starts the program once and returns every line of the check it broke.
-    fn one_command(&mut self, given: &[(String, String)], memory: &mut CaseMemory) -> Vec<Broken> {
+    /// Starts the program once and says what it measured and every line of
+    /// the check that was broken. It changes nothing in the session, so
+    /// several inputs can be run at the same time.
+    fn command_once(&self, given: &[(String, String)], memory: &mut CaseMemory) -> RunReport {
         let check = self.check;
+        let unmeasured = |key: &str, message: String| RunReport {
+            measured: None,
+            broken: vec![(key.to_string(), check.line, message)],
+        };
         let work = match WorkFolder::create() {
             Ok(work) => work,
             Err(problem) => {
-                return vec![(
-                    "work".to_string(),
-                    check.line,
-                    format!("could not make a work folder: {problem}"),
-                )];
+                return unmeasured("work", format!("could not make a work folder: {problem}"));
             }
         };
         let values = self.values(given, work.path());
@@ -360,39 +631,30 @@ impl Session<'_> {
 
         let outcome = match exec::launch(&launch) {
             Ok(outcome) => outcome,
-            Err(problem) => return vec![("start".to_string(), check.line, problem)],
+            Err(problem) => return unmeasured("start", problem),
         };
-        self.took(outcome.wall, given);
-        self.peak_memory_bytes = Some(
-            self.peak_memory_bytes
-                .unwrap_or(0)
-                .max(outcome.peak_memory_bytes),
-        );
-        if self
-            .hungriest
-            .as_ref()
-            .is_none_or(|(most, _)| outcome.peak_memory_bytes > *most)
-        {
-            self.hungriest = Some((outcome.peak_memory_bytes, given.to_vec()));
-        }
-        self.output_was_cut |= outcome.truncated;
+        let measured = Some((outcome.wall, outcome.peak_memory_bytes, outcome.truncated));
 
         if outcome.exit == Exit::TimedOut {
             let message = format!(
                 "timed out after {}",
                 time_text(timeout.as_secs_f64() * 1000.0)
             );
-            return vec![("timeout".to_string(), check.line, message)];
+            return RunReport {
+                measured,
+                broken: vec![("timeout".to_string(), check.line, message)],
+            };
         }
 
         let mut broken = Vec::new();
-        for (name, canary) in &self.secrets {
+        for canary in &self.canaries {
+            let name = &canary.name;
             for (stream, bytes) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
-                if contains_bytes(bytes, canary.as_bytes()) {
+                if let Some(form) = canary.found_in(bytes) {
                     broken.push((
                         format!("secret {name} {stream}"),
                         check.line,
-                        format!("the secret {name} appeared in {stream}"),
+                        format!("the secret {name} appeared in {stream}{form}"),
                     ));
                 }
             }
@@ -406,7 +668,7 @@ impl Session<'_> {
                 broken.push((format!("expect {index}"), expect.line, message));
             }
         }
-        broken
+        RunReport { measured, broken }
     }
 
     /// Notes how long a run took, and which input the longest one had.
@@ -515,16 +777,17 @@ impl Session<'_> {
         self.output_was_cut |= response.truncated;
 
         let mut broken = Vec::new();
-        for (name, canary) in &self.secrets {
+        for canary in &self.canaries {
+            let name = &canary.name;
             for (place, bytes) in [
                 ("the headers", &response.head),
                 ("the body", &response.body),
             ] {
-                if contains_bytes(bytes, canary.as_bytes()) {
+                if let Some(form) = canary.found_in(bytes) {
                     broken.push((
                         format!("secret {name} {place}"),
                         check.line,
-                        format!("the secret {name} appeared in {place}"),
+                        format!("the secret {name} appeared in {place}{form}"),
                     ));
                 }
             }
@@ -676,17 +939,22 @@ impl Session<'_> {
                 .unwrap_or(0)
                 .max(stopped.peak_memory_bytes),
         );
-        for (name, canary) in &self.secrets {
+        for canary in &self.canaries {
+            let name = &canary.name;
             let key = format!("secret {name} printed");
             let printed = [&stopped.stdout, &stopped.stderr]
                 .iter()
-                .any(|stream| contains_bytes(stream, canary.as_bytes()));
-            if printed && !self.tally.iter().any(|(existing, _)| *existing == key) {
+                .find_map(|stream| canary.found_in(stream));
+            if let Some(form) = printed
+                && !self.tally.iter().any(|(existing, _)| *existing == key)
+            {
                 self.tally.push((
                     key,
                     Failure {
                         line: self.check.line,
-                        message: format!("the secret {name} appeared in what the service printed"),
+                        message: format!(
+                            "the secret {name} appeared in what the service printed{form}"
+                        ),
                         inputs: Vec::new(),
                         count: None,
                     },
@@ -1248,10 +1516,13 @@ struct WorkFolder(PathBuf);
 impl WorkFolder {
     fn create() -> std::io::Result<WorkFolder> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // The last part cannot be guessed, so nobody else on the machine
+        // can take the name first and make every run fail.
         let name = format!(
-            "snaglist-work-{}-{}",
+            "snaglist-work-{}-{}-{:08x}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
+            NEXT.fetch_add(1, Ordering::SeqCst),
+            inputs::fresh_seed() as u32
         );
         let path = std::env::temp_dir().join(name);
         // `create` fails if something is already there, so nothing planted
@@ -1284,13 +1555,6 @@ fn render(template: &Template, values: &HashMap<String, String>) -> String {
 
 fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
 }
 
 /// Follows a path such as `items[0].id` into a JSON document.

@@ -665,3 +665,242 @@ fn after_ctrl_c_the_runs_still_to_come_are_not_started() {
         "took {took:?} to end after the signal"
     );
 }
+
+// ---- choosing checks, sharing the work, containing the programs ----
+
+const THREE: &str = "check \"alpha one\"\n run `echo 1`\n expect stdout is \"1\"\n\
+check \"beta two\"\n run `echo 2`\n expect stdout is \"3\"\n\
+check \"Alpha three\"\n run `echo 3`\n expect stdout is \"3\"\n";
+
+#[test]
+fn only_runs_the_checks_it_names() {
+    let project = Project::new(&[("checks.snag", THREE)]);
+    let run = project.snaglist(&[
+        "run",
+        "checks.snag",
+        "--only",
+        "ALPHA",
+        "--json",
+        "out.json",
+    ]);
+    assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+    assert!(
+        run.out.contains("only: 2 of 3 checks chosen"),
+        "{}",
+        run.out
+    );
+    assert!(run.out.contains("alpha one"), "{}", run.out);
+    assert!(run.out.contains("Alpha three"), "{}", run.out);
+    assert!(!run.out.contains("beta two"), "{}", run.out);
+    assert!(run.out.contains("2 checks passed"), "{}", run.out);
+    assert!(
+        run.out.contains("1 check was left out by --only"),
+        "{}",
+        run.out
+    );
+    let json = project.json("out.json");
+    assert_eq!(json["summary"]["checks"], 2);
+    assert_eq!(json["summary"]["left_out"], 1);
+    assert_eq!(json["contained"], false);
+
+    let both = project.snaglist(&["run", "checks.snag", "--only", "one", "--only", "two"]);
+    assert_eq!(both.code, 1, "{}{}", both.out, both.err);
+    assert!(both.out.contains("1 of 2 checks failed"), "{}", both.out);
+}
+
+#[test]
+fn only_that_matches_nothing_is_a_mistake() {
+    let project = Project::new(&[("checks.snag", THREE)]);
+    let run = project.snaglist(&["run", "checks.snag", "--only", "gamma"]);
+    assert_eq!(run.code, 2, "{}{}", run.out, run.err);
+    assert!(
+        run.err.contains("--only matched none of the 3 checks"),
+        "{}",
+        run.err
+    );
+    assert!(run.out.is_empty(), "{}", run.out);
+}
+
+#[test]
+fn jobs_must_be_a_sensible_number() {
+    let project = Project::new(&[("checks.snag", GOOD)]);
+    for bad in ["0", "many", "33"] {
+        let run = project.snaglist(&["run", "checks.snag", "--jobs", bad]);
+        assert_eq!(run.code, 2, "{bad}: {}{}", run.out, run.err);
+        assert!(
+            run.err.contains("--jobs needs a number from 1 to 32"),
+            "{}",
+            run.err
+        );
+    }
+}
+
+#[test]
+fn the_report_reads_the_same_however_many_jobs() {
+    let mut checks = String::new();
+    for number in 0..12 {
+        // Later checks finish first, so order of finishing is not order of writing.
+        let nap = 0.24 - 0.02 * f64::from(number);
+        checks.push_str(&format!(
+            "check \"number {number}\"\n run `sh {{root}}/nap.sh {nap} {number}`\n expect stdout is \"{}\"\n",
+            number - number % 3
+        ));
+    }
+    let project = Project::new(&[
+        ("checks.snag", &checks),
+        ("nap.sh", "sleep \"$1\"\necho \"$2\"\n"),
+    ]);
+    // Times and sizes differ from run to run; everything else must not.
+    let steady = |text: &str| -> String {
+        text.lines()
+            .map(|line| {
+                line.split("  (1 run")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let alone = project.snaglist(&["run", "checks.snag", "--seed", "5", "--jobs", "1"]);
+    let together = project.snaglist(&["run", "checks.snag", "--seed", "5", "--jobs", "6"]);
+    assert_eq!(alone.code, 1, "{}{}", alone.out, alone.err);
+    assert_eq!(together.code, 1, "{}{}", together.out, together.err);
+    assert!(alone.out.contains("8 of 12 checks failed"), "{}", alone.out);
+    assert_eq!(steady(&together.out), steady(&alone.out));
+}
+
+#[test]
+fn text_that_would_reorder_a_report_is_shown_as_codes() {
+    let project = Project::new(&[
+        (
+            "checks.snag",
+            "check \"plain\"\n run `python3 {root}/odd.py`\n expect stdout is \"ok\"\n",
+        ),
+        (
+            "odd.py",
+            "print(chr(0x202e) + 'desrever' + chr(0x2066) + ' ' + chr(27) + '[2Jok')\n",
+        ),
+    ]);
+    let run = project.snaglist(&["run", "checks.snag"]);
+    assert_eq!(run.code, 1, "{}{}", run.out, run.err);
+    assert!(
+        run.out.contains(r"\u{202e}desrever\u{2066} \u{1b}[2Jok"),
+        "{}",
+        run.out
+    );
+    for hidden in [
+        char::from_u32(0x202e).unwrap(),
+        char::from_u32(0x2066).unwrap(),
+        char::from(27),
+    ] {
+        assert!(!run.out.contains(hidden), "{:?} got through", hidden);
+    }
+}
+
+#[cfg(target_os = "linux")]
+const ESCAPES: &str = "check \"writes in its own folder\"\n run `sh {root}/write.sh made.txt`\n expect exit 0\n expect file \"made.txt\" exists\n\
+check \"writes in the project\"\n run `sh {root}/write.sh {root}/planted.txt`\n expect exit 0\n\
+check \"deletes from the project\"\n run `rm {root}/keep.txt`\n expect exit 0\n\
+check \"can still read the project\"\n run `cat {root}/keep.txt`\n expect stdout is \"kept\"\n";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn contained_programs_cannot_write_outside_their_own_folder() {
+    if !snaglist::cage::supported() {
+        // A kernel without Landlock: there is nothing to test here.
+        return;
+    }
+    let files = [
+        ("checks.snag", ESCAPES),
+        ("write.sh", "echo written > \"$1\"\n"),
+        ("keep.txt", "kept\n"),
+    ];
+    let project = Project::new(&files);
+    let run = project.snaglist(&["run", "checks.snag", "--contain", "--jobs", "1"]);
+    assert_eq!(run.code, 1, "{}{}", run.out, run.err);
+    assert!(run.out.contains("contained:"), "{}", run.out);
+    assert!(
+        run.out.contains("PASS  writes in its own folder"),
+        "{}",
+        run.out
+    );
+    assert!(
+        run.out.contains("FAIL  writes in the project"),
+        "{}",
+        run.out
+    );
+    assert!(
+        run.out.contains("FAIL  deletes from the project"),
+        "{}",
+        run.out
+    );
+    assert!(
+        run.out.contains("PASS  can still read the project"),
+        "{}",
+        run.out
+    );
+    assert!(!project.root.join("planted.txt").exists());
+    assert!(project.root.join("keep.txt").exists());
+
+    // Without it, the same checks do what they say.
+    let free = Project::new(&files);
+    let run = free.snaglist(&["run", "checks.snag", "--jobs", "1"]);
+    assert!(
+        run.out.contains("PASS  writes in the project"),
+        "{}",
+        run.out
+    );
+    assert!(free.root.join("planted.txt").exists());
+    assert!(!free.root.join("keep.txt").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_contained_service_cannot_write_outside_its_own_folder() {
+    if !snaglist::cage::supported() {
+        // A kernel without Landlock: there is nothing to test here.
+        return;
+    }
+    const SERVICE: &str = r#"import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            open(sys.argv[2] + "/planted.txt", "w").write("x")
+            body = b"wrote"
+        except OSError:
+            body = b"refused"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+    let project = Project::new(&[
+        (
+            "checks.snag",
+            "serve `python3 {root}/service.py {port} {root}`\ncheck \"asks\"\n request GET \"/\"\n expect body is \"refused\"\n",
+        ),
+        ("service.py", SERVICE),
+    ]);
+    let run = project.snaglist(&["run", "checks.snag", "--contain"]);
+    assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+    assert!(!project.root.join("planted.txt").exists());
+}
+
+#[test]
+fn a_memory_budget_is_not_spoiled_by_the_output_of_the_checks_beside_it() {
+    let project = Project::new(&[
+        (
+            "checks.snag",
+            "check \"prints a lot\"\n given n: int 1..9\n cases 8\n run `python3 {root}/big.py {n}`\n expect stdout contains \"xxx\"\n\
+check \"small\"\n given n: int 1..9\n cases 20\n run `sleep 0`\n budget memory under 8 MB\n",
+        ),
+        ("big.py", "import sys\nsys.stdout.write('x' * 12000000)\n"),
+    ]);
+    let run = project.snaglist(&["run", "checks.snag", "--jobs", "4"]);
+    assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+    assert!(run.out.contains("2 checks passed"), "{}", run.out);
+}

@@ -20,12 +20,44 @@ pub fn quote(text: &str) -> String {
             '\t' => shown.push_str("\\t"),
             '"' => shown.push_str("\\\""),
             '\\' => shown.push_str("\\\\"),
-            c if c.is_control() => shown.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || is_invisible(c) => {
+                shown.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => shown.push(c),
         }
     }
     shown.push('"');
     shown
+}
+
+/// Characters that print as nothing, or that change the order in which the
+/// text around them is displayed. A program under test chooses what it
+/// prints, so these are always shown as codes: otherwise its output could
+/// make a report read differently from what it says.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// One line of a report, with anything that could move the cursor, clear
+/// the screen or reorder the text shown as a code.
+pub(crate) fn one_safe_line(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || is_invisible(c) {
+            safe.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            safe.push(c);
+        }
+    }
+    safe
 }
 
 pub(crate) fn signal_name(signal: i32) -> &'static str {

@@ -4,7 +4,7 @@ use crate::ast::Suite;
 use crate::exec;
 use crate::inputs;
 use crate::report::{self, FileReport, Report, SealState, count};
-use crate::runner::{self, Options};
+use crate::runner::{self, CheckResult, Options, Pool};
 use crate::seal::{self, Seal};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,12 @@ pub const EXIT_SEAL: i32 = 3;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The most programs `--jobs` may ask for. Ctrl-C can only reach as many
+/// running programs as [`exec`] keeps track of, and this stays well below.
+const MOST_JOBS: usize = 32;
+/// The most programs run at once when `--jobs` is not given.
+const USUAL_MOST_JOBS: usize = 8;
+
 const USAGE: &str = "\
 Snaglist checks a finished program from the outside.
 
@@ -34,6 +40,11 @@ Options:
   --lock FILE          where the seal is kept (default: snaglist.lock in the project)
   --seed NUMBER        run: reuse the inputs of an earlier run
   --json FILE          run: also write the results as JSON
+  --only TEXT          run: only the checks with TEXT in their name; may be repeated
+  --jobs NUMBER        run: how many programs to run at once (default: one per
+                       processor, 8 at most; 1 runs everything in turn)
+  --contain            run: stop the programs from writing outside their own
+                       folders (Linux only)
   --require-seal       run: refuse to run checks that are not sealed
   --expect-seal PRINT  run: refuse to run unless the seal has this fingerprint
 
@@ -64,6 +75,9 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write, color: bo
             "--lock",
             "--seed",
             "--json",
+            "--only",
+            "--jobs",
+            "--contain",
             "--require-seal",
             "--expect-seal",
         ],
@@ -96,6 +110,9 @@ struct Args {
     lock: Option<PathBuf>,
     seed: Option<u64>,
     json: Option<PathBuf>,
+    only: Vec<String>,
+    jobs: Option<usize>,
+    contain: bool,
     require_seal: bool,
     expect_seal: Option<String>,
 }
@@ -118,6 +135,10 @@ impl Args {
                 args.require_seal = true;
                 continue;
             }
+            if word == "--contain" {
+                args.contain = true;
+                continue;
+            }
             let value = words
                 .next()
                 .ok_or_else(|| format!("{word} needs a value after it"))?;
@@ -126,6 +147,17 @@ impl Args {
                 "--lock" => args.lock = Some(PathBuf::from(value)),
                 "--json" => args.json = Some(PathBuf::from(value)),
                 "--expect-seal" => args.expect_seal = Some(value.clone()),
+                "--only" => args.only.push(value.clone()),
+                "--jobs" => {
+                    let jobs = value
+                        .parse()
+                        .ok()
+                        .filter(|jobs| (1..=MOST_JOBS).contains(jobs))
+                        .ok_or_else(|| {
+                            format!("--jobs needs a number from 1 to {MOST_JOBS}, not \"{value}\"")
+                        })?;
+                    args.jobs = Some(jobs);
+                }
                 "--seed" => {
                     let seed = value
                         .parse()
@@ -351,46 +383,174 @@ fn check_seal(args: &Args, loaded: &Loaded, err: &mut dyn Write) -> Result<SealS
 fn run(args: &Args, out: &mut dyn Write, err: &mut dyn Write, color: bool) -> Result<i32, i32> {
     let loaded = load(args, err)?;
     let seal = check_seal(args, &loaded, err)?;
+    if args.contain
+        && let Err(problem) = exec::contain_writes()
+    {
+        let _ = writeln!(err, "{problem}. Nothing was run.");
+        return Err(EXIT_MISTAKE);
+    }
+
+    // The checks to run, in the order they are reported: the file each is
+    // in, and the check.
+    let wanted: Vec<String> = args.only.iter().map(|text| text.to_lowercase()).collect();
+    let all = loaded.checks();
+    let chosen: Vec<(usize, &crate::ast::Check)> = loaded
+        .files
+        .iter()
+        .enumerate()
+        .flat_map(|(file, loaded)| loaded.suite.checks.iter().map(move |check| (file, check)))
+        .filter(|(_, check)| {
+            let name = check.name.to_lowercase();
+            wanted.is_empty() || wanted.iter().any(|text| name.contains(text))
+        })
+        .collect();
+    if chosen.is_empty() && !wanted.is_empty() {
+        let _ = writeln!(
+            err,
+            "--only matched none of the {}. Nothing was run.",
+            count("check", all)
+        );
+        return Err(EXIT_MISTAKE);
+    }
+
     let seed = args.seed.unwrap_or_else(inputs::fresh_seed);
     let options = Options {
         root: loaded.root.clone(),
         seed,
     };
+    let jobs = args.jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|processors| processors.get())
+            .unwrap_or(1)
+            .min(USUAL_MOST_JOBS)
+    });
 
     let _ = writeln!(
         out,
         "snaglist {VERSION}\n{}\nseed: {seed}",
         report::seal_line(&seal)
     );
+    if chosen.len() < all {
+        let _ = writeln!(
+            out,
+            "only: {} of {} chosen",
+            chosen.len(),
+            count("check", all)
+        );
+    }
+    if args.contain {
+        let _ = writeln!(
+            out,
+            "contained: the programs cannot write outside their own folders"
+        );
+    }
+
+    // Shows each result as soon as every check before it has been shown, so
+    // the report reads the same however the work was shared out.
+    let mut results: Vec<Option<CheckResult>> = chosen.iter().map(|_| None).collect();
+    let mut shown_up_to = 0;
+    let mut titled: Option<usize> = None;
+    let mut show = |results: &[Option<CheckResult>], out: &mut dyn Write| {
+        while let Some(Some(result)) = results.get(shown_up_to) {
+            let file = chosen[shown_up_to].0;
+            if titled != Some(file) {
+                titled = Some(file);
+                let file = &loaded.files[file];
+                let title = match &file.suite.name {
+                    Some(name) => format!("{} ({name})", file.label),
+                    None => file.label.clone(),
+                };
+                let _ = writeln!(out, "\n{title}");
+            }
+            let _ = write!(out, "{}", report::check_lines(result, color));
+            shown_up_to += 1;
+        }
+        let _ = out.flush();
+    };
+
+    // First, side by side, the checks that do not mind company.
+    let shared: Vec<usize> = (0..chosen.len())
+        .filter(|&index| jobs > 1 && !runner::runs_alone(chosen[index].1))
+        .collect();
+    if !shared.is_empty() {
+        let pool = Pool::new(jobs);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..jobs.min(shared.len()) {
+                let done = done.clone();
+                let (pool, next, shared, chosen, options) =
+                    (&pool, &next, &shared, &chosen, &options);
+                scope.spawn(move || {
+                    loop {
+                        let turn = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(&index) = shared.get(turn) else {
+                            break;
+                        };
+                        if exec::interrupted().is_some() {
+                            break;
+                        }
+                        let result = runner::run_check_with(chosen[index].1, options, pool);
+                        // What a check reports once it was interrupted is the
+                        // interruption, not the program, so it is dropped.
+                        if exec::interrupted().is_some() {
+                            break;
+                        }
+                        let _ = done.send((index, result));
+                    }
+                });
+            }
+            drop(done);
+            for (index, result) in finished {
+                results[index] = Some(result);
+                show(&results, out);
+            }
+        });
+    }
+    // Then, one at a time, the checks that need the machine to themselves.
+    for index in 0..chosen.len() {
+        if results[index].is_some() || exec::interrupted().is_some() {
+            continue;
+        }
+        let result = runner::run_check(chosen[index].1, &options);
+        if exec::interrupted().is_some() {
+            break;
+        }
+        results[index] = Some(result);
+        show(&results, out);
+    }
+
+    if let Some(signal) = exec::interrupted() {
+        let _ = out.flush();
+        let unfinished = results
+            .iter()
+            .position(|result| result.is_none())
+            .map(|index| chosen[index].1.name.as_str())
+            .unwrap_or_default();
+        let _ = writeln!(
+            err,
+            "interrupted: stopped what was running; \"{unfinished}\" and the checks after it did not finish"
+        );
+        return Ok(128 + signal);
+    }
+
     let mut report = Report {
         seed,
         root: path_text(&loaded.root),
         seal,
+        left_out: all - chosen.len(),
+        contained: args.contain,
         files: Vec::new(),
     };
-    for file in &loaded.files {
-        let title = match &file.suite.name {
-            Some(name) => format!("{} ({name})", file.label),
-            None => file.label.clone(),
-        };
-        let _ = writeln!(out, "\n{title}");
-        let mut checks = Vec::new();
-        for check in &file.suite.checks {
-            let result = runner::run_check(check, &options);
-            if let Some(signal) = exec::interrupted() {
-                // What the check in progress reported is the interruption,
-                // not the program, so nothing more is printed or written.
-                let _ = out.flush();
-                let _ = writeln!(
-                    err,
-                    "interrupted: stopped what was running; \"{}\" and the checks after it did not finish",
-                    check.name
-                );
-                return Ok(128 + signal);
-            }
-            let _ = write!(out, "{}", report::check_lines(&result, color));
-            let _ = out.flush();
-            checks.push(result);
+    let mut results = results.into_iter().flatten();
+    for (index, file) in loaded.files.iter().enumerate() {
+        let checks: Vec<CheckResult> = chosen
+            .iter()
+            .filter(|(in_file, _)| *in_file == index)
+            .filter_map(|_| results.next())
+            .collect();
+        if checks.is_empty() && !wanted.is_empty() {
+            continue;
         }
         report.files.push(FileReport {
             path: file.label.clone(),

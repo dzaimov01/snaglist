@@ -1,6 +1,7 @@
 //! Turns results into text for a person and JSON for a machine.
 
 use crate::runner::{CheckResult, bytes_text, quote, time_text};
+use crate::text::one_safe_line;
 
 pub struct FileReport {
     /// As shown to the user: relative to the project when inside it.
@@ -18,6 +19,10 @@ pub struct Report {
     pub seed: u64,
     pub root: String,
     pub seal: SealState,
+    /// How many checks in these files `--only` left out.
+    pub left_out: usize,
+    /// True when the programs could not write outside their own folders.
+    pub contained: bool,
     pub files: Vec<FileReport>,
 }
 
@@ -84,7 +89,8 @@ pub fn check_lines(result: &CheckResult, color: bool) -> String {
     for failure in &result.failures {
         text.push_str(&format!(
             "        line {}: {}\n",
-            failure.line, failure.message
+            failure.line,
+            one_safe_line(&failure.message)
         ));
         let mut detail = Vec::new();
         if !failure.inputs.is_empty() {
@@ -105,7 +111,7 @@ pub fn check_lines(result: &CheckResult, color: bool) -> String {
         }
     }
     for note in &result.notes {
-        text.push_str(&format!("        note: {note}\n"));
+        text.push_str(&format!("        note: {}\n", one_safe_line(note)));
     }
     text
 }
@@ -126,7 +132,7 @@ fn input_text(value: &str) -> String {
 pub fn summary_lines(report: &Report) -> String {
     let total = report.checks().count();
     let failed = report.failed();
-    if failed == 0 {
+    let mut text = if failed == 0 {
         format!("{} passed\n", count("check", total))
     } else {
         format!(
@@ -134,7 +140,16 @@ pub fn summary_lines(report: &Report) -> String {
             count("check", total),
             report.seed
         )
+    };
+    // A pass of some of the checks must not read as a pass of all of them.
+    if report.left_out > 0 {
+        text.push_str(&format!(
+            "{} {} left out by --only\n",
+            count("check", report.left_out),
+            if report.left_out == 1 { "was" } else { "were" }
+        ));
     }
+    text
 }
 
 pub fn to_json(report: &Report) -> String {
@@ -161,7 +176,13 @@ pub fn to_json(report: &Report) -> String {
         "root": report.root,
         "seal": seal,
         "passed": report.passed(),
-        "summary": { "checks": total, "passed": total - report.failed(), "failed": report.failed() },
+        "contained": report.contained,
+        "summary": {
+            "checks": total,
+            "passed": total - report.failed(),
+            "failed": report.failed(),
+            "left_out": report.left_out,
+        },
         "files": files,
     });
     let mut text = serde_json::to_string_pretty(&document).expect("a report is always valid JSON");

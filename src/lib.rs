@@ -1,6 +1,7 @@
 //! Snaglist: a small language for checking a finished program from the outside.
 
 pub mod ast;
+pub mod cage;
 pub mod cli;
 pub mod exec;
 pub mod http;
